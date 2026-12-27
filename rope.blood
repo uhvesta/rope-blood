@@ -131,7 +131,6 @@ priv fn pack_level(move nodes: Vec<Node>) -> Node {
         let h = cur[0].height() + 1
         let total = cur.len()
         let next = Vec.with_capacity<Node>((total + MAX_CHILDREN - 1) / MAX_CHILDREN)
-        let i: u64 = 0
         let src = move cur
         // Drain `src` into groups of size [MIN_CHILDREN..=MAX_CHILDREN].
         let groups: Vec<u64> = []
