@@ -1,0 +1,824 @@
+/// A balanced B-tree UTF-8 rope with O(log N) edits and byte/char/line/UTF-16 indexing.
+namespace rope
+
+priv const MAX_LEAF: u64 = 1024
+priv const MIN_LEAF: u64 = 512
+priv const MAX_CHILDREN: u64 = 16
+priv const MIN_CHILDREN: u64 = 8
+
+/// Aggregate text metrics for a leaf chunk or subtree.
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    pub bytes: u64 = 0
+    pub chars: u64 = 0
+    pub lines: u64 = 0
+    pub utf16: u64 = 0
+}
+
+pub fn Summary.add(a: Summary, b: Summary) -> Summary {
+    Summary { bytes: a.bytes + b.bytes, chars: a.chars + b.chars, lines: a.lines + b.lines, utf16: a.utf16 + b.utf16 }
+}
+
+pub fn Summary.of_str(s: str) -> Summary {
+    let bytes = s.len()
+    let chars: u64 = 0
+    let lines: u64 = 0
+    let utf16: u64 = 0
+    let i: u64 = 0
+    while i < bytes {
+        let b = s.byte(i)
+        if b < 128 {
+            if b == '\n' { lines += 1 }
+            chars += 1
+            utf16 += 1
+            i += 1
+        } else {
+            let step: u64 = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+            chars += 1
+            utf16 += if step == 4 { 2 } else { 1 }
+            i += step
+        }
+    }
+    Summary { bytes, chars, lines, utf16 }
+}
+
+priv enum Node {
+    Leaf { summary: Summary, text: str }
+    Branch { summary: Summary, height: u8, children: Vec<Node> }
+}
+
+priv fn Node.summary(n: Node) -> Summary {
+    match n {
+        .Leaf { summary, .. } => summary
+        .Branch { summary, .. } => summary
+    }
+}
+
+priv fn Node.height(n: Node) -> u8 {
+    match n {
+        .Leaf { .. } => 0
+        .Branch { height, .. } => height
+    }
+}
+
+priv fn make_leaf(move text: str) -> Node {
+    let summary = Summary.of_str(text)
+    Node.Leaf { summary, text }
+}
+
+priv fn make_branch(height: u8, move children: Vec<Node>) -> Node {
+    let summary = Summary {}
+    for c in children { summary = summary.add(c.summary()) }
+    Node.Branch { summary, height, children }
+}
+
+priv fn lesser(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Finds a good UTF-8 char boundary near `target` in `s`, preferring right after `\n` near the middle.
+priv fn split_point(s: str, target: u64) -> u64 {
+    let n = s.len()
+    let at = lesser(target, n)
+    while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+    if at == 0 && n > 0 {
+        at = 1
+        while at < n && !s.is_char_boundary(at) { at += 1 }
+    }
+    // Look within +/- 64 bytes for a newline boundary (never exceeding MAX_LEAF).
+    let lo = if at > 64 { at - 64 } else { 1 }
+    let hi = lesser(at + 64, lesser(n, MAX_LEAF))
+    let best = at
+    let best_dist: u64 = 1000
+    for i in lo..hi {
+        if s.byte(i - 1) == '\n' {
+            let d = if i >= at { i - at } else { at - i }
+            if d < best_dist {
+                best_dist = d
+                best = i
+            }
+        }
+    }
+    best
+}
+
+/// Splits `text` into leaf nodes of at most [[MAX_LEAF]] bytes each.
+priv fn leaves_of(text: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let n = text.len()
+    if n == 0 {
+        out.push(make_leaf(""))
+        return out
+    }
+    let pos: u64 = 0
+    while pos < n {
+        let rem = n - pos
+        if rem <= MAX_LEAF {
+            out.push(make_leaf(text[pos..n].clone()))
+            break
+        }
+        let target = if rem < MAX_LEAF + MIN_LEAF { rem / 2 } else { MAX_LEAF }
+        let take = split_point(text[pos..n], target)
+        out.push(make_leaf(text[pos..pos + take].clone()))
+        pos += take
+    }
+    out
+}
+
+/// Packs a uniform-height sequence of nodes into a single balanced B-tree root.
+priv fn pack_level(move nodes: Vec<Node>) -> Node {
+    let cur = move nodes
+    if cur.is_empty() { return make_leaf("") }
+    while cur.len() > 1 {
+        let h = cur[0].height() + 1
+        let total = cur.len()
+        let next = Vec.with_capacity<Node>((total + MAX_CHILDREN - 1) / MAX_CHILDREN)
+        let i: u64 = 0
+        let src = move cur
+        // Drain `src` into groups of size [MIN_CHILDREN..=MAX_CHILDREN].
+        let groups: Vec<u64> = []
+        let left = total
+        while left > 0 {
+            let take = if left <= MAX_CHILDREN { left } else if left < MAX_CHILDREN + MIN_CHILDREN { left / 2 } else { MAX_CHILDREN }
+            groups.push(take)
+            left -= take
+        }
+        let gi: u64 = 0
+        let batch = Vec.with_capacity<Node>(groups[0])
+        for node in move src {
+            batch.push(move node)
+            if batch.len() == groups[gi] {
+                next.push(make_branch(h, move batch))
+                gi += 1
+                if gi < groups.len() { batch = Vec.with_capacity<Node>(groups[gi]) } else { batch = [] }
+            }
+        }
+        cur = move next
+    }
+    for root in move cur { return root }
+    make_leaf("")
+}
+
+/// A balanced UTF-8 rope supporting O(log N) edits and coordinate queries.
+pub struct Rope {
+    priv root: Node
+}
+
+pub fn Rope.new() -> Rope { Rope { root: make_leaf("") } }
+
+pub fn Rope.from_str(text: str) -> Rope { Rope { root: pack_level(leaves_of(text)) } }
+
+pub fn Rope.summary(r: Rope) -> Summary { r.root.summary() }
+
+pub fn Rope.len_bytes(r: Rope) -> u64 { r.root.summary().bytes }
+
+pub fn Rope.len_chars(r: Rope) -> u64 { r.root.summary().chars }
+
+pub fn Rope.len_lines(r: Rope) -> u64 { r.root.summary().lines + 1 }
+
+pub fn Rope.len_utf16(r: Rope) -> u64 { r.root.summary().utf16 }
+
+pub fn Rope.is_empty(r: Rope) -> bool { r.len_bytes() == 0 }
+
+/// Clamps `byte_idx` down to a valid UTF-8 character boundary within `0..=len_bytes()`.
+pub fn Rope.clamp_byte(r: Rope, byte_idx: u64) -> u64 {
+    let total = r.len_bytes()
+    if byte_idx >= total { return total }
+    let (chunk, base) = r.chunk_at_byte(byte_idx)
+    let off = byte_idx - base
+    while off > 0 && !chunk.is_char_boundary(off) { off -= 1 }
+    base + off
+}
+
+/// Returns `(chunk_str, chunk_start_byte)` for the leaf containing `byte_idx`.
+pub fn Rope.chunk_at_byte(r: Rope, byte_idx: u64) -> (str, u64) {
+    let total = r.len_bytes()
+    if total == 0 { return ("", 0) }
+    let idx = if byte_idx >= total { total - 1 } else { byte_idx }
+    chunk_at_byte_node(r.root, idx, 0)
+}
+
+priv fn chunk_at_byte_node(n: Node, target: u64, base: u64) -> (str, u64) {
+    match n {
+        .Leaf { text, .. } => (text.clone(), base)
+        .Branch { children, .. } => {
+            let off = base
+            for i in 0..children.len() {
+                let b = children[i].summary().bytes
+                if target < off + b || i + 1 == children.len() {
+                    return chunk_at_byte_node(children[i], target, off)
+                }
+                off += b
+            }
+            ("", base)
+        }
+    }
+}
+
+pub fn Rope.byte_at(r: Rope, byte_idx: u64) -> u8 {
+    let (chunk, base) = r.chunk_at_byte(byte_idx)
+    chunk.byte(byte_idx - base)
+}
+
+pub fn Rope.to_string(r: Rope) -> str {
+    let out = std.text.Builder.with_capacity(r.len_bytes())
+    collect_all(r.root, mut out)
+    out.finish()
+}
+
+priv fn collect_all(n: Node, mut out: std.text.Builder) {
+    match n {
+        .Leaf { text, .. } => out.push_str(text)
+        .Branch { children, .. } => for c in children { collect_all(c, mut out) }
+    }
+}
+
+/// Extracts UTF-8 bytes `from..to` (clamped to valid char boundaries).
+pub fn Rope.slice_bytes(r: Rope, from: u64, to: u64) -> str {
+    let a = r.clamp_byte(from)
+    let b = r.clamp_byte(to)
+    if a >= b { return "" }
+    let out = std.text.Builder.with_capacity(b - a)
+    collect_range(r.root, 0, a, b, mut out)
+    out.finish()
+}
+
+priv fn collect_range(n: Node, base: u64, from: u64, to: u64, mut out: std.text.Builder) {
+    let end = base + n.summary().bytes
+    if end <= from || base >= to { return }
+    if base >= from && end <= to {
+        collect_all(n, mut out)
+        return
+    }
+    match n {
+        .Leaf { text, .. } => {
+            let a = if from > base { from - base } else { 0 }
+            let b = lesser(to - base, text.len())
+            if a < b { out.push_str(text[a..b]) }
+        }
+        .Branch { children, .. } => {
+            let off = base
+            for c in children {
+                let sz = c.summary().bytes
+                if off < to && off + sz > from { collect_range(c, off, from, to, mut out) }
+                off += sz
+            }
+        }
+    }
+}
+
+/// 0-based line index containing `byte_idx`.
+pub fn Rope.byte_to_line(r: Rope, byte_idx: u64) -> u64 {
+    let target = lesser(byte_idx, r.len_bytes())
+    byte_to_line_node(r.root, target, 0, 0)
+}
+
+priv fn byte_to_line_node(n: Node, target: u64, base_b: u64, base_l: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let lim = lesser(target - base_b, text.len())
+            let l = base_l
+            for i in 0..lim { if text.byte(i) == '\n' { l += 1 } }
+            l
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let ol = base_l
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target <= ob + s.bytes || i + 1 == children.len() {
+                    return byte_to_line_node(children[i], target, ob, ol)
+                }
+                ob += s.bytes
+                ol += s.lines
+            }
+            ol
+        }
+    }
+}
+
+/// Starting byte offset of 0-based `line_idx` (or `len_bytes()` when `line_idx >= len_lines()`).
+pub fn Rope.line_to_byte(r: Rope, line_idx: u64) -> u64 {
+    if line_idx == 0 { return 0 }
+    if line_idx >= r.len_lines() { return r.len_bytes() }
+    line_to_byte_node(r.root, line_idx, 0, 0)
+}
+
+priv fn line_to_byte_node(n: Node, target_line: u64, base_b: u64, base_l: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let need = target_line - base_l
+            let seen: u64 = 0
+            for i in 0..text.len() {
+                if text.byte(i) == '\n' {
+                    seen += 1
+                    if seen == need { return base_b + i + 1 }
+                }
+            }
+            base_b + text.len()
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let ol = base_l
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target_line <= ol + s.lines || i + 1 == children.len() {
+                    return line_to_byte_node(children[i], target_line, ob, ol)
+                }
+                ob += s.bytes
+                ol += s.lines
+            }
+            ob
+        }
+    }
+}
+
+/// Returns line `line_idx` including its trailing `\n` if present.
+pub fn Rope.line_with_newline(r: Rope, line_idx: u64) -> str {
+    if line_idx >= r.len_lines() { return "" }
+    let a = r.line_to_byte(line_idx)
+    let b = if line_idx + 1 < r.len_lines() { r.line_to_byte(line_idx + 1) } else { r.len_bytes() }
+    r.slice_bytes(a, b)
+}
+
+/// Returns line `line_idx` without any trailing `\n` (or `\r\n`).
+pub fn Rope.line(r: Rope, line_idx: u64) -> str {
+    if line_idx >= r.len_lines() { return "" }
+    let a = r.line_to_byte(line_idx)
+    let b = if line_idx + 1 < r.len_lines() { r.line_to_byte(line_idx + 1) } else { r.len_bytes() }
+    if b > a && r.byte_at(b - 1) == '\n' { b -= 1 }
+    if b > a && r.byte_at(b - 1) == '\r' { b -= 1 }
+    r.slice_bytes(a, b)
+}
+
+/// Converts a byte offset to a Unicode scalar char offset.
+pub fn Rope.byte_to_char(r: Rope, byte_idx: u64) -> u64 {
+    let target = r.clamp_byte(byte_idx)
+    byte_to_char_node(r.root, target, 0, 0)
+}
+
+priv fn byte_to_char_node(n: Node, target: u64, base_b: u64, base_c: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let lim = lesser(target - base_b, text.len())
+            let c = base_c
+            let i: u64 = 0
+            while i < lim {
+                let b = text.byte(i)
+                i += if b < 128 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                c += 1
+            }
+            c
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let oc = base_c
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target <= ob + s.bytes || i + 1 == children.len() {
+                    return byte_to_char_node(children[i], target, ob, oc)
+                }
+                ob += s.bytes
+                oc += s.chars
+            }
+            oc
+        }
+    }
+}
+
+/// Converts a Unicode scalar char offset to a byte offset.
+pub fn Rope.char_to_byte(r: Rope, char_idx: u64) -> u64 {
+    if char_idx >= r.len_chars() { return r.len_bytes() }
+    char_to_byte_node(r.root, char_idx, 0, 0)
+}
+
+priv fn char_to_byte_node(n: Node, target: u64, base_b: u64, base_c: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let need = target - base_c
+            let seen: u64 = 0
+            let i: u64 = 0
+            while i < text.len() && seen < need {
+                let b = text.byte(i)
+                i += if b < 128 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                seen += 1
+            }
+            base_b + i
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let oc = base_c
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target <= oc + s.chars || i + 1 == children.len() {
+                    return char_to_byte_node(children[i], target, ob, oc)
+                }
+                ob += s.bytes
+                oc += s.chars
+            }
+            ob
+        }
+    }
+}
+
+/// Converts a byte offset to a UTF-16 code-unit offset.
+pub fn Rope.byte_to_utf16(r: Rope, byte_idx: u64) -> u64 {
+    let target = r.clamp_byte(byte_idx)
+    byte_to_utf16_node(r.root, target, 0, 0)
+}
+
+priv fn byte_to_utf16_node(n: Node, target: u64, base_b: u64, base_u: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let lim = lesser(target - base_b, text.len())
+            let u = base_u
+            let i: u64 = 0
+            while i < lim {
+                let b = text.byte(i)
+                if b < 128 {
+                    u += 1
+                    i += 1
+                } else {
+                    let step: u64 = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                    u += if step == 4 { 2 } else { 1 }
+                    i += step
+                }
+            }
+            u
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let ou = base_u
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target <= ob + s.bytes || i + 1 == children.len() {
+                    return byte_to_utf16_node(children[i], target, ob, ou)
+                }
+                ob += s.bytes
+                ou += s.utf16
+            }
+            ou
+        }
+    }
+}
+
+/// Converts a UTF-16 code-unit offset to a byte offset.
+pub fn Rope.utf16_to_byte(r: Rope, u16_idx: u64) -> u64 {
+    if u16_idx >= r.len_utf16() { return r.len_bytes() }
+    utf16_to_byte_node(r.root, u16_idx, 0, 0)
+}
+
+priv fn utf16_to_byte_node(n: Node, target: u64, base_b: u64, base_u: u64) -> u64 {
+    match n {
+        .Leaf { text, .. } => {
+            let need = target - base_u
+            let seen: u64 = 0
+            let i: u64 = 0
+            while i < text.len() && seen < need {
+                let b = text.byte(i)
+                if b < 128 {
+                    seen += 1
+                    i += 1
+                } else {
+                    let step: u64 = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                    let units: u64 = if step == 4 { 2 } else { 1 }
+                    if seen + units > need { break }
+                    seen += units
+                    i += step
+                }
+            }
+            base_b + i
+        }
+        .Branch { children, .. } => {
+            let ob = base_b
+            let ou = base_u
+            for i in 0..children.len() {
+                let s = children[i].summary()
+                if target <= ou + s.utf16 || i + 1 == children.len() {
+                    return utf16_to_byte_node(children[i], target, ob, ou)
+                }
+                ob += s.bytes
+                ou += s.utf16
+            }
+            ob
+        }
+    }
+}
+
+pub fn Rope.byte_to_line_col(r: Rope, byte_idx: u64) -> (u64, u64) {
+    let b = r.clamp_byte(byte_idx)
+    let ln = r.byte_to_line(b)
+    (ln, b - r.line_to_byte(ln))
+}
+
+pub fn Rope.byte_to_line_utf16(r: Rope, byte_idx: u64) -> (u64, u64) {
+    let b = r.clamp_byte(byte_idx)
+    let ln = r.byte_to_line(b)
+    let start_b = r.line_to_byte(ln)
+    (ln, r.byte_to_utf16(b) - r.byte_to_utf16(start_b))
+}
+
+pub fn Rope.line_utf16_to_byte(r: Rope, line: u64, utf16_col: u64) -> u64 {
+    let start_b = r.line_to_byte(line)
+    let end_b = if line + 1 < r.len_lines() {
+        let next = r.line_to_byte(line + 1)
+        if next > start_b && r.byte_at(next - 1) == '\n' { next - 1 } else { next }
+    } else { r.len_bytes() }
+    let start_u = r.byte_to_utf16(start_b)
+    let end_u = r.byte_to_utf16(end_b)
+    r.utf16_to_byte(lesser(start_u + utf16_col, end_u))
+}
+
+// ---- Split & Concat (O(log N) B-tree primitives powering insert/remove/replace)
+
+/// Splits `n` at byte offset `at` (`0 <= at <= n.summary().bytes`), returning `(left, right)`.
+priv fn split_node(move n: Node, at: u64) -> (Option<Node>, Option<Node>) {
+    let total = n.summary().bytes
+    if at == 0 { return (.None, .Some(move n)) }
+    if at >= total { return (.Some(move n), .None) }
+    match move n {
+        .Leaf { text, .. } => {
+            let l = make_leaf(text[0..at].clone())
+            let r = make_leaf(text[at..text.len()].clone())
+            (.Some(move l), .Some(move r))
+        }
+        .Branch { height, children, .. } => {
+            let lefts: Vec<Node> = []
+            let rights: Vec<Node> = []
+            let off: u64 = 0
+            let done = false
+            for child in move children {
+                let sz = child.summary().bytes
+                if done {
+                    rights.push(move child)
+                } else if off + sz <= at {
+                    lefts.push(move child)
+                } else if off >= at {
+                    rights.push(move child)
+                    done = true
+                } else {
+                    let (cl, cr) = split_node(move child, at - off)
+                    if move cl is .Some(x) { lefts.push(move x) }
+                    if move cr is .Some(x) { rights.push(move x) }
+                    done = true
+                }
+                off += sz
+            }
+            let l = collapse_children(height, move lefts)
+            let r = collapse_children(height, move rights)
+            (move l, move r)
+        }
+    }
+}
+
+priv fn collapse_children(height: u8, move children: Vec<Node>) -> Option<Node> {
+    if children.is_empty() { return .None }
+    if children.len() == 1 {
+        for c in move children { return .Some(move c) }
+        return .None
+    }
+    // Children may have different heights after splitting; join them cleanly left-to-right.
+    let acc: Option<Node> = .None
+    for c in move children {
+        acc = match move acc {
+            .None => .Some(move c)
+            .Some(prev) => .Some(concat_nodes(move prev, move c))
+        }
+    }
+    let _ = height
+    acc
+}
+
+/// Concatenates two balanced B-tree nodes of arbitrary heights in O(|h1 - h2|).
+priv fn concat_nodes(move a: Node, move b: Node) -> Node {
+    if a.summary().bytes == 0 { return b }
+    if b.summary().bytes == 0 { return a }
+    let ha = a.height()
+    let hb = b.height()
+    if ha == hb {
+        if ha == 0 {
+            let ta = match move a { .Leaf { text, .. } => text, _ => "" }
+            let tb = match move b { .Leaf { text, .. } => text, _ => "" }
+            if ta.len() + tb.len() <= MAX_LEAF {
+                let out = std.text.Builder.with_capacity(ta.len() + tb.len())
+                out.push_str(ta)
+                out.push_str(tb)
+                return make_leaf(out.finish())
+            }
+            let pair: Vec<Node> = []
+            pair.push(make_leaf(move ta))
+            pair.push(make_leaf(move tb))
+            return make_branch(1, move pair)
+        }
+        return merge_same_height(move a, move b)
+    }
+    if ha > hb {
+        match push_right(move a, move b) {
+            (left, .None) => left
+            (left, .Some(right)) => {
+                let h = left.height() + 1
+                let pair: Vec<Node> = []
+                pair.push(move left)
+                pair.push(move right)
+                make_branch(h, move pair)
+            }
+        }
+    } else {
+        match push_left(move a, move b) {
+            (left, .None) => left
+            (left, .Some(right)) => {
+                let h = left.height() + 1
+                let pair: Vec<Node> = []
+                pair.push(move left)
+                pair.push(move right)
+                make_branch(h, move pair)
+            }
+        }
+    }
+}
+
+priv fn merge_same_height(move a: Node, move b: Node) -> Node {
+    match move a {
+        .Branch { height, children: ca, .. } => match move b {
+            .Branch { children: cb, .. } => {
+                let total = ca.len() + cb.len()
+                if total <= MAX_CHILDREN {
+                    let all = Vec.with_capacity<Node>(total)
+                    for c in move ca { all.push(move c) }
+                    for c in move cb { all.push(move c) }
+                    return make_branch(height, move all)
+                }
+                let mid = total / 2
+                let lefts = Vec.with_capacity<Node>(mid)
+                let rights = Vec.with_capacity<Node>(total - mid)
+                for c in move ca { if lefts.len() < mid { lefts.push(move c) } else { rights.push(move c) } }
+                for c in move cb { if lefts.len() < mid { lefts.push(move c) } else { rights.push(move c) } }
+                let pair: Vec<Node> = []
+                pair.push(make_branch(height, move lefts))
+                pair.push(make_branch(height, move rights))
+                make_branch(height + 1, move pair)
+            }
+            leaf_b => {
+                let h = height + 1
+                let pair: Vec<Node> = []
+                pair.push(make_branch(height, move ca))
+                pair.push(move leaf_b)
+                make_branch(h, move pair)
+            }
+        }
+        leaf_a => {
+            let h = leaf_a.height() + 1
+            let pair: Vec<Node> = []
+            pair.push(move leaf_a)
+            pair.push(move b)
+            make_branch(h, move pair)
+        }
+    }
+}
+
+/// Inserts `item` (height < `a.height()`) at the right spine of `a`.
+priv fn push_right(move a: Node, move item: Node) -> (Node, Option<Node>) {
+    match move a {
+        .Branch { height, children, .. } => {
+            if height == item.height() + 1 {
+                let merged = append_or_merge_leaf(move children, move item)
+                return finish_branch(height, move merged)
+            }
+            let last = children.try_pop()
+            if move last is .Some(tail) {
+                let (t1, t2) = push_right(move tail, move item)
+                children.push(move t1)
+                if move t2 is .Some(extra) { children.push(move extra) }
+            }
+            finish_branch(height, move children)
+        }
+        leaf => (move leaf, .Some(move item))
+    }
+}
+
+/// Inserts `item` (height < `b.height()`) at the left spine of `b`.
+priv fn push_left(move item: Node, move b: Node) -> (Node, Option<Node>) {
+    match move b {
+        .Branch { height, children, .. } => {
+            if height == item.height() + 1 {
+                let merged = prepend_or_merge_leaf(move item, move children)
+                return finish_branch(height, move merged)
+            }
+            let rest = Vec.with_capacity<Node>(children.len() + 1)
+            let pending: Option<Node> = .Some(move item)
+            for c in move children {
+                if std.mem.replace(mut pending, .None) is .Some(it) {
+                    let (t1, t2) = push_left(move it, move c)
+                    rest.push(move t1)
+                    if move t2 is .Some(extra) { rest.push(move extra) }
+                } else {
+                    rest.push(move c)
+                }
+            }
+            finish_branch(height, move rest)
+        }
+        leaf => (move item, .Some(move leaf))
+    }
+}
+
+priv fn append_or_merge_leaf(move children: Vec<Node>, move item: Node) -> Vec<Node> {
+    if !children.is_empty() && item.height() == 0 && children[children.len() - 1].height() == 0 && children[children.len() - 1].summary().bytes + item.summary().bytes <= MAX_LEAF {
+        let last = children.try_pop()
+        if move last is .Some(prev) {
+            let ta = match prev { .Leaf { text, .. } => text, _ => "" }
+            let tb = match item { .Leaf { text, .. } => text, _ => "" }
+            let out = std.text.Builder.with_capacity(ta.len() + tb.len())
+            out.push_str(ta)
+            out.push_str(tb)
+            children.push(make_leaf(out.finish()))
+            return children
+        }
+    }
+    children.push(move item)
+    children
+}
+
+priv fn prepend_or_merge_leaf(move item: Node, move children: Vec<Node>) -> Vec<Node> {
+    if !children.is_empty() && item.height() == 0 && children[0].height() == 0 && item.summary().bytes + children[0].summary().bytes <= MAX_LEAF {
+        let out_vec = Vec.with_capacity<Node>(children.len())
+        let pending: Option<Node> = .Some(move item)
+        for c in move children {
+            if std.mem.replace(mut pending, .None) is .Some(it) {
+                let ta = match move it { .Leaf { text, .. } => text, _ => "" }
+                let tb = match move c { .Leaf { text, .. } => text, _ => "" }
+                let out = std.text.Builder.with_capacity(ta.len() + tb.len())
+                out.push_str(ta)
+                out.push_str(tb)
+                out_vec.push(make_leaf(out.finish()))
+            } else {
+                out_vec.push(move c)
+            }
+        }
+        return out_vec
+    }
+    let out_vec = Vec.with_capacity<Node>(children.len() + 1)
+    out_vec.push(move item)
+    for c in move children { out_vec.push(move c) }
+    out_vec
+}
+
+priv fn finish_branch(height: u8, move children: Vec<Node>) -> (Node, Option<Node>) {
+    if children.len() <= MAX_CHILDREN {
+        return (make_branch(height, move children), .None)
+    }
+    let mid = children.len() / 2
+    let lefts = Vec.with_capacity<Node>(mid)
+    let rights = Vec.with_capacity<Node>(children.len() - mid)
+    for c in move children { if lefts.len() < mid { lefts.push(move c) } else { rights.push(move c) } }
+    (make_branch(height, move lefts), .Some(make_branch(height, move rights)))
+}
+
+/// Replaces bytes `from..to` with `text` in O(log N + |text|).
+pub fn Rope.replace(mut r: Rope, from: u64, to: u64, text: str) {
+    let a = r.clamp_byte(from)
+    let b = r.clamp_byte(to)
+    if b < a { b = a }
+    if a == b && text.is_empty() { return }
+    let old = std.mem.replace(mut r.root, make_leaf(""))
+    let (left, rest) = split_node(move old, a)
+    let right: Option<Node> = match move rest {
+        .Some(node) => split_node(move node, b - a).1
+        .None => .None
+    }
+    let mid: Option<Node> = if text.is_empty() { .None } else { .Some(pack_level(leaves_of(text))) }
+    let acc: Option<Node> = move left
+    if move mid is .Some(m) {
+        acc = match move acc { .Some(l) => .Some(concat_nodes(move l, move m)), .None => .Some(move m) }
+    }
+    if move right is .Some(rt) {
+        acc = match move acc { .Some(l) => .Some(concat_nodes(move l, move rt)), .None => .Some(move rt) }
+    }
+    r.root = match move acc { .Some(node) => move node, .None => make_leaf("") }
+}
+
+pub fn Rope.insert(mut r: Rope, byte_idx: u64, text: str) { r.replace(byte_idx, byte_idx, text) }
+
+pub fn Rope.remove(mut r: Rope, from: u64, to: u64) { r.replace(from, to, "") }
+
+/// Verifies all B-tree structural and summary invariants. Returns an error message or `""`.
+pub fn Rope.check_invariants(r: Rope) -> str { check_node(r.root) }
+
+priv fn check_node(n: Node) -> str {
+    match n {
+        .Leaf { summary, text } => {
+            if text.len() > MAX_LEAF { return "leaf exceeded MAX_LEAF: ${text.len()}" }
+            if summary != Summary.of_str(text) { return "leaf summary mismatch" }
+            ""
+        }
+        .Branch { summary, height, children } => {
+            if children.is_empty() || children.len() > MAX_CHILDREN { return "invalid child count: ${children.len()}" }
+            let sum = Summary {}
+            for c in children {
+                if c.height() + 1 != height { return "height mismatch: child ${c.height()} under $height" }
+                let err = check_node(c)
+                if !err.is_empty() { return err }
+                sum = sum.add(c.summary())
+            }
+            if sum != summary { return "branch summary mismatch" }
+            ""
+        }
+    }
+}

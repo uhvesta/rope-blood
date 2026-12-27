@@ -1,0 +1,5 @@
+/// `rope`: zero-capability, pure-Blood B-tree UTF-8 rope with byte, char, line, and UTF-16 metrics.
+Package {
+    name: "rope"
+    version: "0.1.0"
+}

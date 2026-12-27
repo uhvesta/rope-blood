@@ -1,0 +1,124 @@
+namespace rope
+
+priv struct Rng { s: u64 }
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.s = x
+    x
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv fn ref_byte_to_line(s: str, b: u64) -> u64 {
+    let l: u64 = 0
+    for i in 0..b { if s.byte(i) == '\n' { l += 1 } }
+    l
+}
+
+priv fn ref_line_to_byte(s: str, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    let l: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            l += 1
+            if l == line { return i + 1 }
+        }
+    }
+    s.len()
+}
+
+test "empty and small rope metrics, lines, and UTF-16 conversions" {
+    let empty = Rope.new()
+    assert empty.is_empty()
+    assert empty.len_bytes() == 0
+    assert empty.len_lines() == 1
+    assert empty.to_string() == ""
+    assert empty.line(0) == ""
+    assert empty.check_invariants() == ""
+
+    let r = Rope.from_str("hello\ncafé\na😀b\nend")
+    assert r.check_invariants() == ""
+    assert r.len_lines() == 4
+    assert r.line(0) == "hello"
+    assert r.line(1) == "café"
+    assert r.line(2) == "a😀b"
+    assert r.line(3) == "end"
+    assert r.line_with_newline(0) == "hello\n"
+    assert r.line_with_newline(3) == "end"
+    assert r.byte_to_line_utf16(r.line_to_byte(2) + 5) == (2, 3)
+    assert r.line_utf16_to_byte(2, 3) == r.line_to_byte(2) + 5
+}
+
+test "large multi-level rope builds balanced tree and streams chunks identically" {
+    let sb = std.text.Builder.new()
+    for i in 0..600 { sb.push_str("line $i: the quick brown fox jumps over the lazy dog é 😀\n") }
+    let big = sb.finish()
+    let r = Rope.from_str(big)
+    assert r.check_invariants() == ""
+    assert r.len_bytes() == big.len()
+    assert r.len_lines() == 601
+    assert r.to_string() == big
+    assert r.line(300) == "line 300: the quick brown fox jumps over the lazy dog é 😀"
+
+    // Reconstruct entire document via `chunk_at_byte` (simulating TSInput.read streaming).
+    let rebuilt = std.text.Builder.with_capacity(r.len_bytes())
+    let pos: u64 = 0
+    while pos < r.len_bytes() {
+        let (chunk, base) = r.chunk_at_byte(pos)
+        assert base == pos
+        assert !chunk.is_empty()
+        rebuilt.push_str(chunk)
+        pos += chunk.len()
+    }
+    assert rebuilt.finish() == big
+}
+
+test "randomized fuzz: 300 inserts, removes, and replaces match reference string and preserve invariants" {
+    let ref_s = "initial line\nsecond é line\nthird 😀 line\n"
+    let r = Rope.from_str(ref_s)
+    let rng = Rng { s: 0xC0FFEE }
+    let pieces: Vec<str> = [
+        "x",
+        "hello world ",
+        "\n",
+        "\nfoo\nbar\nbaz\n",
+        "café 日本語 😀🚀",
+        std.text.repeat("long chunk data 0123456789\n", 60),
+        "",
+    ]
+    for _ in 0..300 {
+        let len = ref_s.len()
+        let raw_a = rng.below(len + 1)
+        let raw_b = rng.below(len + 1)
+        let a = if raw_a <= raw_b { raw_a } else { raw_b }
+        let b = if raw_a <= raw_b { raw_b } else { raw_a }
+        // Clamp to valid char boundaries.
+        while a > 0 && !ref_s.is_char_boundary(a) { a -= 1 }
+        while b > 0 && !ref_s.is_char_boundary(b) { b -= 1 }
+        if b < a { b = a }
+        // Bound document size so test stays fast while exercising multi-level splits and merges.
+        let text = if len > 12000 { "" } else { pieces[rng.below(pieces.len())] }
+        r.replace(a, b, text)
+        let out = std.text.Builder.with_capacity(a + text.len() + (len - b))
+        out.push_str(ref_s[0..a])
+        out.push_str(text)
+        out.push_str(ref_s[b..len])
+        ref_s = out.finish()
+
+        assert r.check_invariants() == ""
+        assert r.len_bytes() == ref_s.len()
+        assert r.to_string() == ref_s
+
+        let probe = rng.below(ref_s.len() + 1)
+        while probe > 0 && !ref_s.is_char_boundary(probe) { probe -= 1 }
+        assert r.byte_to_line(probe) == ref_byte_to_line(ref_s, probe)
+        let ln = rng.below(r.len_lines())
+        assert r.line_to_byte(ln) == ref_line_to_byte(ref_s, ln)
+        assert r.char_to_byte(r.byte_to_char(probe)) == probe
+        assert r.utf16_to_byte(r.byte_to_utf16(probe)) == probe
+    }
+}
